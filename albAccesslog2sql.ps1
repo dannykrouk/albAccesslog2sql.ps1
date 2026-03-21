@@ -595,20 +595,21 @@ try {
     # Parse and import logs
     $allLogEntries = @()
     
-    Write-Log "`nProcessing log files..." -Color Cyan -LogFilePath $LogFile
+    Write-Log "`nProcessing log files... $logFiles.Count ..." -Color Cyan -LogFilePath $LogFile
     
     $totalRecordsImported = 0
     $filesProcessed = 0
     
-    foreach ($logFile in $logFiles) {
-        Write-Log "`nProcessing file: $($logFile.Name)" -Color White -LogFilePath $LogFile
-        $lines = Get-Content -Path $logFile.FullName
+    foreach ($currentlogFile in $logFiles) {
+		# Write-Log "`nProcessing file: $($currentlogFile)" -Color White -LogFilePath $LogFile
+        Write-Log "`nProcessing file: $($currentlogFile.Name)" -Color White -LogFilePath $LogFile
+        $lines = Get-Content -Path $currentlogFile.FullName
         
         $fileLogEntries = @()
         $lineNumber = 0
         foreach ($line in $lines) {
             $lineNumber++
-            $entry = Parse-ALBLogLine -LogLine $line -FileName $logFile.Name -LineNumber $lineNumber -TimeZone $TimeZone -UrlPathFilter $UrlPathFilter -StatusCodeFilter $StatusCodeFilter
+            $entry = Parse-ALBLogLine -LogLine $line -FileName $currentlogFile.Name -LineNumber $lineNumber -TimeZone $TimeZone -UrlPathFilter $UrlPathFilter -StatusCodeFilter $StatusCodeFilter
             if ($entry) {
                 $fileLogEntries += $entry
             }
