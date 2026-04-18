@@ -3,11 +3,13 @@
     Imports AWS Application Load Balancer (ALB) access logs into SQL Server with filtering by status codes.
 
 .DESCRIPTION
-    This script processes AWS ALB access log files, creates a SQL Server table schema,
-    and imports the log data into the database.
+    This script processes AWS ALB access log files and imports the log data into the database.  AWS delivers the 
+    logs in a .gz format that PowerShell has trouble reliably extracting.  So, please unzip the files first with 
+    a command such as this: 
+    "C:\Program Files\7-Zip\7z.exe" e "C:\Logs\*.gz" -o"C:\Logs\" -y" 
 
 .PARAMETER LogDirectory
-    Directory containing the AWS load balancer log files (*.log or *.gz files)
+    Directory containing the AWS load balancer log files (*.log files)
 
 .PARAMETER ConnectionStringFile
     Path to a text file containing the SQL Server connection string
@@ -15,15 +17,20 @@
 .PARAMETER TableName
     Name of the table to create/use (default: "ALBAccessLogs")
 
-.PARAMETER DecompressGz
-    Automatically decompress .gz files (default: $true)
-
 .PARAMETER BatchSize
     Number of records to insert per batch (default: 50, max recommended: 61 due to SQL Server's 2100 parameter limit)
 
 .PARAMETER TimeZone
     Time zone ID for converting timestamps to local time (default: "Pacific Standard Time")
     Use [System.TimeZoneInfo]::GetSystemTimeZones() to see available time zones
+
+.PARAMETER StartTime
+    Optional start time filter (in TimeZone specified). Only imports entries with timestamps on or after this time.
+    Format: "yyyy-MM-dd HH:mm:ss" or any parseable datetime string
+
+.PARAMETER EndTime
+    Optional end time filter (in TimeZone specified). Only imports entries with timestamps before or at this time.
+    Format: "yyyy-MM-dd HH:mm:ss" or any parseable datetime string
 
 .PARAMETER UrlPathFilter
     Optional URL path prefix filter (e.g., "/mobile/"). Only imports entries where the URL path starts with this text.
@@ -37,22 +44,27 @@
     Optional path to a log file where all output will be written in addition to the console.
 
 .EXAMPLE
-    .albAccesslog2sql.ps1 -LogDirectory "C:\Logs\ALB" -ConnectionStringFile "C:\Config\sqlconnection.txt"
+    .\albAccesslog2sql.ps1 -LogDirectory "C:\Logs\ALB" -ConnectionStringFile "C:\Config\sqlconnection.txt"
 
 .EXAMPLE
-    .albAccesslog2sql.ps1 -LogDirectory "C:\Logs" -ConnectionStringFile ".\connection.txt" -StatusCodeFilter 400,404,500
+    .\albAccesslog2sql.ps1 -LogDirectory "C:\Logs" -ConnectionStringFile ".\connection.txt" -StatusCodeFilter 400,404,500
     
     Imports only entries with status codes 400, 404, or 500 (error responses)
 
 .EXAMPLE
-    .albAccesslog2sql.ps1 -LogDirectory "C:\Logs" -ConnectionStringFile ".\connection.txt" -StatusCodeFilter 200,201 -UrlPathFilter "/api/"
+    .\albAccesslog2sql.ps1 -LogDirectory "C:\Logs" -ConnectionStringFile ".\connection.txt" -StatusCodeFilter 200,201 -UrlPathFilter "/api/"
     
     Imports only successful API requests (status 200 or 201 with URL path starting with /api/)
 
 .EXAMPLE
-    .albAccesslog2sql.ps1 -LogDirectory "C:\Logs" -ConnectionStringFile ".\connection.txt" -StatusCodeFilter 500,502,503,504 -LogFile "errors.log"
+    .\albAccesslog2sql.ps1 -LogDirectory "C:\Logs" -ConnectionStringFile ".\connection.txt" -StatusCodeFilter 500,502,503,504 -LogFile "errors.log"
     
     Imports only server error responses (5xx codes) and logs all output to errors.log
+
+.EXAMPLE
+    .\albAccesslog2sql.ps1 -LogDirectory "C:\Logs" -ConnectionStringFile ".\connection.txt" -StartTime "2026-03-17 10:00:00" -EndTime "2026-03-17 18:00:00"
+    
+    Imports only entries between 10:00 AM and 6:00 PM in the specified timezone (default: Pacific Standard Time)
 #>
 
 [CmdletBinding()]
@@ -67,13 +79,16 @@ param(
     [string]$TableName = "ALBAccessLogs",
     
     [Parameter(Mandatory = $false)]
-    [bool]$DecompressGz = $true,
-    
-    [Parameter(Mandatory = $false)]
     [int]$BatchSize = 50,
     
     [Parameter(Mandatory = $false)]
     [string]$TimeZone = "Pacific Standard Time",
+    
+    [Parameter(Mandatory = $false)]
+    [string]$StartTime = $null,
+    
+    [Parameter(Mandatory = $false)]
+    [string]$EndTime = $null,
     
     [Parameter(Mandatory = $false)]
     [string]$UrlPathFilter = $null,
@@ -180,6 +195,8 @@ function Parse-ALBLogLine {
         [string]$FileName,
         [int]$LineNumber,
         [string]$TimeZone,
+        [DateTime]$StartTimeUtc = [DateTime]::MinValue,
+        [DateTime]$EndTimeUtc = [DateTime]::MaxValue,
         [string]$UrlPathFilter = $null,
         [int[]]$StatusCodeFilter = $null
     )
@@ -264,19 +281,29 @@ function Parse-ALBLogLine {
                 # Parse as UTC (the 'Z' suffix indicates UTC/Zulu time)
                 $timestamp = [DateTime]::Parse($fields[1], $null, [System.Globalization.DateTimeStyles]::RoundtripKind)
                 
+                # Ensure the timestamp is treated as UTC
+                if ($timestamp.Kind -ne [System.DateTimeKind]::Utc) {
+                    $timestamp = [DateTime]::SpecifyKind($timestamp, [System.DateTimeKind]::Utc)
+                }
+                
+                # Apply time range filter (comparing UTC timestamps)
+                if ($timestamp -lt $StartTimeUtc -or $timestamp -gt $EndTimeUtc) {
+                    return $null
+                }
+                
                 # Convert to specified timezone
-                if ($timestamp -and $TimeZone) {
+                if ($timestamp -and ![string]::IsNullOrWhiteSpace($TimeZone)) {
                     try {
                         $tz = [System.TimeZoneInfo]::FindSystemTimeZoneById($TimeZone)
-                        # Since timestamp is already UTC, convert directly to target timezone
-                        if ($timestamp.Kind -eq [System.DateTimeKind]::Utc) {
-                            $timestampLocal = [System.TimeZoneInfo]::ConvertTimeFromUtc($timestamp, $tz)
-                        } else {
-                            # If not explicitly UTC, assume it is and specify UTC kind
-                            $utcTime = [DateTime]::SpecifyKind($timestamp, [System.DateTimeKind]::Utc)
-                            $timestampLocal = [System.TimeZoneInfo]::ConvertTimeFromUtc($utcTime, $tz)
-                        }
+                        
+                        # Convert to target timezone
+                        $timestampLocal = [System.TimeZoneInfo]::ConvertTimeFromUtc($timestamp, $tz)
                     } catch {
+                        # If timezone conversion fails, log it once per file (not per line)
+                        if ($script:timezoneWarningShown -ne $true) {
+                            Write-Warning "Invalid timezone '$TimeZone'. Use [System.TimeZoneInfo]::GetSystemTimeZones() to see valid IDs."
+                            $script:timezoneWarningShown = $true
+                        }
                         $timestampLocal = $null
                     }
                 }
@@ -384,8 +411,8 @@ function Import-LogEntries {
     $recordsInserted = 0
     
     # Validate batch size against SQL Server parameter limit (2100 parameters)
-    # Each record uses 34 parameters, so max is floor(2100/34) = 61
-    $maxBatchSize = [Math]::Floor(2100 / 34)
+    # Each record uses 37 parameters, so max is floor(2100/37) = 56
+    $maxBatchSize = [Math]::Floor(2100 / 37)
     if ($BatchSize -gt $maxBatchSize) {
         Write-Warning "BatchSize of $BatchSize exceeds SQL Server parameter limit. Reducing to $maxBatchSize"
         $BatchSize = $maxBatchSize
@@ -491,38 +518,6 @@ INSERT INTO [$TableName] (
     Write-Log "Successfully inserted $recordsInserted of $totalRecords records." -Color Green -LogFilePath $LogFilePath
 }
 
-# Function to decompress .gz files
-function Expand-GzFile {
-    param(
-        [string]$FilePath
-    )
-    
-    $outputPath = $FilePath -replace '\.gz$', ''
-    
-    if (Test-Path $outputPath) {
-        Write-Log "Decompressed file already exists: $outputPath" -Color Yellow -LogFilePath $LogFile
-        return $outputPath
-    }
-    
-    try {
-        $inputStream = New-Object System.IO.FileStream $FilePath, ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::Read)
-        $gzipStream = New-Object System.IO.Compression.GzipStream $inputStream, ([System.IO.Compression.CompressionMode]::Decompress)
-        $outputStream = New-Object System.IO.FileStream $outputPath, ([System.IO.FileMode]::Create), ([System.IO.FileAccess]::Write)
-        
-        $gzipStream.CopyTo($outputStream)
-        
-        $outputStream.Close()
-        $gzipStream.Close()
-        $inputStream.Close()
-        
-        Write-Log "Decompressed: $FilePath" -Color Green -LogFilePath $LogFile
-        return $outputPath
-    } catch {
-        Write-Warning "Failed to decompress $FilePath : $_"
-        return $null
-    }
-}
-
 # Main script execution
 try {
     Write-Log "`n=== AWS ALB Log Importer ===" -Color Cyan -LogFilePath $LogFile
@@ -530,6 +525,47 @@ try {
     Write-Log "Connection String File: $ConnectionStringFile" -Color White -LogFilePath $LogFile
     Write-Log "Table: $TableName" -Color White -LogFilePath $LogFile
     Write-Log "Batch Size: $BatchSize" -Color White -LogFilePath $LogFile
+    Write-Log "Time Zone: $TimeZone" -Color White -LogFilePath $LogFile
+    
+    # Get timezone info for conversion
+    $tz = $null
+    try {
+        $tz = [System.TimeZoneInfo]::FindSystemTimeZoneById($TimeZone)
+    } catch {
+        throw "Invalid TimeZone: $TimeZone. Use [System.TimeZoneInfo]::GetSystemTimeZones() to see valid IDs."
+    }
+    
+    # Parse and validate time filters (interpret as local timezone, convert to UTC for comparison)
+    $startTimeUtc = [DateTime]::MinValue
+    $endTimeUtc = [DateTime]::MaxValue
+    
+    if (![string]::IsNullOrWhiteSpace($StartTime)) {
+        try {
+            $startTimeLocal = [DateTime]::Parse($StartTime)
+            # Convert from specified timezone to UTC
+            $startTimeUtc = [System.TimeZoneInfo]::ConvertTimeToUtc($startTimeLocal, $tz)
+            Write-Log "Start Time Filter: $($startTimeLocal.ToString('yyyy-MM-dd HH:mm:ss')) $TimeZone (UTC: $($startTimeUtc.ToString('yyyy-MM-dd HH:mm:ss')))" -Color White -LogFilePath $LogFile
+        } catch {
+            throw "Invalid StartTime format: $StartTime. Use format: yyyy-MM-dd HH:mm:ss"
+        }
+    }
+    
+    if (![string]::IsNullOrWhiteSpace($EndTime)) {
+        try {
+            $endTimeLocal = [DateTime]::Parse($EndTime)
+            # Convert from specified timezone to UTC
+            $endTimeUtc = [System.TimeZoneInfo]::ConvertTimeToUtc($endTimeLocal, $tz)
+            Write-Log "End Time Filter: $($endTimeLocal.ToString('yyyy-MM-dd HH:mm:ss')) $TimeZone (UTC: $($endTimeUtc.ToString('yyyy-MM-dd HH:mm:ss')))" -Color White -LogFilePath $LogFile
+        } catch {
+            throw "Invalid EndTime format: $EndTime. Use format: yyyy-MM-dd HH:mm:ss"
+        }
+    }
+    
+    # Validate time range
+    if ($startTimeUtc -gt $endTimeUtc) {
+        throw "StartTime cannot be after EndTime"
+    }
+    
     if ($UrlPathFilter) {
         Write-Log "URL Path Filter: $UrlPathFilter" -Color White -LogFilePath $LogFile
     }
@@ -563,18 +599,7 @@ try {
     
     # Get log files
     Write-Log "`nScanning for log files..." -Color Cyan -LogFilePath $LogFile
-    $logFiles = @()
-    $logFiles += Get-ChildItem -Path $LogDirectory -Filter "*.log" -File
-    
-    if ($DecompressGz) {
-        $gzFiles = Get-ChildItem -Path $LogDirectory -Filter "*.gz" -File
-        foreach ($gzFile in $gzFiles) {
-            $decompressedFile = Expand-GzFile -FilePath $gzFile.FullName
-            if ($decompressedFile) {
-                $logFiles += Get-Item $decompressedFile
-            }
-        }
-    }
+    $logFiles = Get-ChildItem -Path $LogDirectory -Filter "*.log" -File
     
     if ($logFiles.Count -eq 0) {
         throw "No log files found in $LogDirectory"
@@ -593,29 +618,38 @@ try {
     New-ALBLogTable -Connection $connection -TableName $TableName -LogFilePath $LogFile
     
     # Parse and import logs
-    $allLogEntries = @()
-    
-    Write-Log "`nProcessing log files... $logFiles.Count ..." -Color Cyan -LogFilePath $LogFile
+    Write-Log "`nProcessing log files..." -Color Cyan -LogFilePath $LogFile
     
     $totalRecordsImported = 0
     $filesProcessed = 0
     
     foreach ($currentlogFile in $logFiles) {
-		# Write-Log "`nProcessing file: $($currentlogFile)" -Color White -LogFilePath $LogFile
         Write-Log "`nProcessing file: $($currentlogFile.Name)" -Color White -LogFilePath $LogFile
-        $lines = Get-Content -Path $currentlogFile.FullName
+        
+        # Check file size before reading
+        $fileSize = (Get-Item $currentlogFile.FullName).Length
+        Write-Log "  File size: $fileSize bytes" -Color White -LogFilePath $LogFile
+        
+        if ($fileSize -eq 0) {
+            Write-Warning "  File is empty, skipping"
+            continue
+        }
+        
+        $lines = Get-Content -Path $currentlogFile.FullName -Encoding UTF8
+        
+        Write-Log "  Read $($lines.Count) lines from file" -Color White -LogFilePath $LogFile
         
         $fileLogEntries = @()
         $lineNumber = 0
         foreach ($line in $lines) {
             $lineNumber++
-            $entry = Parse-ALBLogLine -LogLine $line -FileName $currentlogFile.Name -LineNumber $lineNumber -TimeZone $TimeZone -UrlPathFilter $UrlPathFilter -StatusCodeFilter $StatusCodeFilter
+            $entry = Parse-ALBLogLine -LogLine $line -FileName $currentlogFile.Name -LineNumber $lineNumber -TimeZone $TimeZone -StartTimeUtc $startTimeUtc -EndTimeUtc $endTimeUtc -UrlPathFilter $UrlPathFilter -StatusCodeFilter $StatusCodeFilter
             if ($entry) {
                 $fileLogEntries += $entry
             }
         }
         
-        Write-Log "  Parsed $($fileLogEntries.Count) valid log entries from $($logFile.Name)" -Color White -LogFilePath $LogFile
+        Write-Log "  Parsed $($fileLogEntries.Count) valid log entries" -Color White -LogFilePath $LogFile
         
         if ($fileLogEntries.Count -gt 0) {
             Import-LogEntries -Connection $connection -TableName $TableName -LogEntries $fileLogEntries -BatchSize $BatchSize -LogFilePath $LogFile
